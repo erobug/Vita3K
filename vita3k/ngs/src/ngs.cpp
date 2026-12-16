@@ -312,41 +312,65 @@ void Voice::init(Rack *mama) {
 }
 
 Ptr<Patch> Voice::patch(const MemState &mem, const int32_t index, int32_t subindex, int32_t dest_index, Ptr<Voice> source, Ptr<Voice> dest) {
+    if (!rack) {
+        return {};
+    }
     const std::lock_guard<std::mutex> guard(mutex());
 
-    if (index >= MAX_OUTPUT_PORT) {
+    // The host-side routing table is sized from the voice's output_count, so both ends of the range
+    // have to be rejected. A negative index slips past an upper-bound-only check and then indexes
+    // the vector from the wrong end.
+    if (index < 0 || index >= MAX_OUTPUT_PORT) {
         // We don't have enough port for you!
         return {};
     }
 
     // [vita3k-ngs] routing table lives host-side, keyed by this voice's guest address
-    auto &patches = rack->patch_table_for(Ptr<Voice>(this, mem), mem);
+    auto &ports = rack->patch_table_for(Ptr<Voice>(this, mem), mem);
+
+    // output_count can be smaller than MAX_OUTPUT_PORT, so the table is the tighter bound.
+    if (index >= static_cast<int32_t>(ports.size())) {
+        return {};
+    }
 
     // Look if another patch has already been there
     if (subindex == -1) {
-        for (int32_t i = 0; i < static_cast<int32_t>(patches[index].size()); i++) {
-            if (!patches[index][i] || (patches[index])[i].get(mem)->output_sub_index == -1) {
+        for (int32_t i = 0; i < static_cast<int32_t>(ports[index].size()); i++) {
+            if (!ports[index][i] || (ports[index])[i].get(mem)->output_sub_index == -1) {
                 subindex = i;
                 break;
             }
         }
     }
 
-    if (subindex >= static_cast<int32_t>(patches[index].size())) {
+    // -1 is the "allocate one for me" sentinel and has been resolved above; anything still
+    // negative is a caller error. Checked before subindex indexes, not after.
+    if (subindex < 0) {
         return {};
     }
 
-    if (patches[index][subindex] && patches[index][subindex].get(mem)->output_sub_index != -1) {
+    if (subindex >= static_cast<int32_t>(ports[index].size())) {
+        return {};
+    }
+
+    if (ports[index][subindex] && ports[index][subindex].get(mem)->output_sub_index != -1) {
         // You just hit an occupied subindex! You won't get to eat, stay in detention.
         return {};
     }
 
-    if (!patches[index][subindex]) {
+    if (!ports[index][subindex]) {
         // Create the patch incase it's not yet existed
-        patches[index][subindex] = rack->alloc_and_init<Patch>(mem);
+        ports[index][subindex] = rack->alloc_and_init<Patch>(mem);
+        if (!ports[index][subindex]) {
+            // [vita3k-ngs] pool could not satisfy the allocation; bail instead of dereferencing null
+            return {};
+        }
     }
 
-    Patch *patch = patches[index][subindex].get(mem);
+    Patch *patch = ports[index][subindex].get(mem);
+    if (!patch) {
+        return {};
+    }
 
     patch->output_sub_index = subindex;
     patch->output_index = index;
@@ -357,7 +381,7 @@ Ptr<Patch> Voice::patch(const MemState &mem, const int32_t index, int32_t subind
     // Initialize the matrix
     memset(patch->volume_matrix, 0, sizeof(patch->volume_matrix));
 
-    return patches[index][subindex];
+    return ports[index][subindex];
 }
 
 bool Voice::remove_patch(const MemState &mem, const Ptr<Patch> patch) {
@@ -495,12 +519,34 @@ uint32_t System::get_required_memspace_size(SceNgsSystemInitParams *parameters) 
 }
 
 uint32_t Rack::get_required_memspace_size(MemState &mem, SceNgsRackDescription *description) {
-    uint32_t buffer_size = 0;
-    if (description->definition)
-        // multiply by 2 because there are 2 copies of each buffer
-        buffer_size = 2 * get_voice_definition_size(description->definition.get(mem));
+    // [vita3k-ngs] mirror exactly what init_rack allocates in the guest memspace: one Rack header,
+    // one Voice per voice_count, each module's parameter buffer (single copy -- the VoiceLock
+    // duplicate is gone), and one Patch per (output port, sub-index). The old formula used the
+    // maximum module parameter total and multiplied it by two, which disagreed with the real
+    // per-voice cost and left small racks without room for their parameter buffer or patches
+    // (observed: 280 B budget vs rack 128 + voice 152, then alloc(76) -> pool exhausted).
+    uint32_t per_voice_data = 0;
+    if (description->definition) {
+        std::vector<std::unique_ptr<Module>> mods;
+        apply_voice_definition(description->definition.get(mem), mods);
+        for (const auto &mod : mods) {
+            if (mod)
+                per_voice_data += mod->get_buffer_parameter_size();
+        }
+    }
 
-    return sizeof(ngs::Rack) + description->voice_count * (sizeof(ngs::Voice) + buffer_size + description->patches_per_output * description->definition.get(mem)->output_count * sizeof(ngs::Patch));
+    // [ngs-layout] Budget patches by the definition's output_count, not by MAX_OUTPUT_PORT.
+    // A game lays its racks out back to back using exactly the size we report here, and it
+    // places the System block independently -- if a rack is over-reported it grows past the
+    // System block and both end up overlapping (observed: rack #2 reported 23,664 B while only
+    // 22,064 B were available before System at 0x83865700, so System landed inside rack #2).
+    // Voice::patch only ever indexes ports below the definition's output count, so budgeting
+    // MAX_OUTPUT_PORT ports wasted (MAX_OUTPUT_PORT - output_count) slots per voice.
+    const uint32_t output_count = description->definition ? description->definition.get(mem)->output_count : 0;
+    const uint32_t patch_bytes = description->patches_per_output
+        * output_count * static_cast<uint32_t>(sizeof(ngs::Patch));
+
+    return sizeof(ngs::Rack) + description->voice_count * (sizeof(ngs::Voice) + per_voice_data + patch_bytes);
 }
 
 bool init(State &ngs, MemState &mem) {
@@ -549,7 +595,14 @@ void release_system(State &ngs, const MemState &mem, System *system) {
             continue;
         for (const auto &voice : rack->voices) {
             system->voice_scheduler().deque_voice(voice.get(mem));
+            // Same teardown as release_rack: let each module release its own resources before
+            // the host tables go away. Player and ATRAC9 both destroy resamplers here, so
+            // dropping ModuleData without this would leak them.
             Voice *v = voice.get(mem);
+            for (size_t i = 0; i < rack->modules.size() && i < v->datas().size(); i++) {
+                if (rack->modules[i])
+                    rack->modules[i]->cleanup_voice_state(v->datas()[i]);
+            }
             Voice::release_host_state(v);
             v->~Voice();
         }
@@ -604,20 +657,24 @@ bool init_rack(State &ngs, const MemState &mem, System *system, SceNgsBufferInfo
         v->init(rack);
 
         // [vita3k-ngs] register this voice's routing table host-side (it used to be a Voice member,
-        // and Voice lives in guest memory whose size games are billed for).
+        // and Voice lives in guest memory whose size games are billed for). Only the ports the
+        // definition actually declares are provisioned, matching get_required_memspace_size.
         auto &table = rack->patch_table_for(voice, mem);
+        // A recycled guest address can still hold the previous voice's routing here, and resize()
+        // keeps existing elements when the size is unchanged -- stale Patch handles would then
+        // survive and this voice would mix into the old destinations. Clear before provisioning.
         for (auto &patches : table)
             patches.clear();
-        for (uint32_t port = 0; port < MAX_OUTPUT_PORT; port++)
+        const uint32_t port_count = std::min<uint32_t>(MAX_OUTPUT_PORT, rack->vdef ? rack->vdef->output_count : 0);
+        for (uint32_t port = 0; port < port_count; port++)
             table[port].resize(rack->patches_per_output);
 
         // Allocate parameter buffer info for each voice
         for (size_t i = 0; i < rack->modules.size(); i++) {
             v->datas()[i].info.size = rack->modules[i]->get_buffer_parameter_size();
             v->datas()[i].info.data = rack->alloc_raw(v->datas()[i].info.size);
-            // from the behavior of games, it looks like the other info buffer (there are two copies because of VoiceLock) is located right after the first
-            // one, so copy this behavior, to avoid a game overwriting some important ngs struct
-            rack->alloc_raw(v->datas()[i].info.size);
+            // [vita3k-ngs] the duplicate VoiceLock copy is no longer allocated in guest memory:
+            // it doubled per-voice cost and overflowed the game's audio carve-out.
 
             v->datas()[i].parent = v;
             v->datas()[i].index = static_cast<uint32_t>(i);

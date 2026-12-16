@@ -769,8 +769,10 @@ EXPORT(SceInt32, sceNgsVoiceGetOutputPatch, ngs::Voice *voice, const SceInt32 ou
 
     // [vita3k-ngs] routing table is host-side, keyed by the guest voice address
     auto *patch_table = voice->rack->find_patch_table(Ptr<ngs::Voice>(voice, emuenv.mem), emuenv.mem);
-    if (!patch_table)
+    if (!patch_table || output_index >= static_cast<SceInt32>(patch_table->size()))
         return RET_ERROR(SCE_NGS_ERROR_INVALID_HANDLE);
+    if (output_subindex >= static_cast<SceInt32>((*patch_table)[output_index].size()))
+        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     *patch = (*patch_table)[output_index][output_subindex];
     ngs::Patch *output_patch = nullptr;
@@ -938,7 +940,15 @@ EXPORT(SceInt32, sceNgsVoicePatchSetVolume, ngs::Patch *patch, const SceInt32 ou
     if (!emuenv.cfg.current_config.ngs_enable)
         return SCE_NGS_OK;
 
-    if (!patch || patch->output_sub_index == -1)
+    // [vita3k-ngs] A patch handle stays valid after its routing slot is released (output_sub_index
+    // becomes -1), and the title legitimately sets the volume on it before re-routing or to
+    // preconfigure the next patch. Rejecting those calls left volume_matrix at zero, so the
+    // source mixed to silence: that is why sound effects were inaudible while music (whose
+    // patch the title configures after routing) worked.
+    if (!patch)
+        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
+
+    if (output_channel < 0 || output_channel > 1 || input_channel < 0 || input_channel > 1)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     patch->volume_matrix[output_channel][input_channel] = vol;
@@ -951,7 +961,11 @@ EXPORT(SceInt32, sceNgsVoicePatchSetVolumes, ngs::Patch *patch, const SceInt32 o
     if (!emuenv.cfg.current_config.ngs_enable)
         return SCE_NGS_OK;
 
-    if (!patch || patch->output_sub_index == -1)
+    // [vita3k-ngs] see sceNgsVoicePatchSetVolume: do not reject an unrouted patch.
+    if (!patch || !volumes)
+        return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
+
+    if (output_channel < 0 || output_channel > 1)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     for (int i = 0; i < std::min(vols, 2); i++)
@@ -965,7 +979,10 @@ EXPORT(SceInt32, sceNgsVoicePatchSetVolumesMatrix, ngs::Patch *patch, const SceN
     if (!emuenv.cfg.current_config.ngs_enable)
         return 0;
 
-    if (!patch || patch->output_sub_index == -1)
+    // [vita3k-ngs] see sceNgsVoicePatchSetVolume: an unrouted patch must still accept its matrix,
+    // otherwise the title believes it muted a source while the matrix stays at its old value,
+    // and a newly prepared patch keeps the all-zero matrix that mixes to silence.
+    if (!patch || !matrix)
         return RET_ERROR(SCE_NGS_ERROR_INVALID_ARG);
 
     memcpy(patch->volume_matrix, matrix->matrix, sizeof(matrix->matrix));
@@ -1004,8 +1021,36 @@ EXPORT(SceUInt32, sceNgsVoicePlay, ngs::Voice *voice) {
     }
 
     voice->is_pending = true;
-    if (!voice->rack->system->voice_scheduler().play(emuenv.mem, voice)) {
-        return RET_ERROR(SCE_NGS_ERROR);
+
+    // [vita3k-ngs] VoicePlay on an already-running voice is not an error on hardware, but it also
+    // does not restart anything. Answer each state for what it really is rather than reporting
+    // success and letting the caller believe a restart happened:
+    //
+    //   AVAILABLE                 -> actually start it (the normal path)
+    //   ACTIVE, already queued    -> success, nothing to do
+    //   ACTIVE, not queued        -> requeue through deque_insert so patch dependencies still
+    //                                decide where it goes; a plain push_back would put a voice
+    //                                ahead of the voices it consumes
+    //   FINALIZING                -> refuse. The scheduler's update() calls stop() on this voice
+    //                                unconditionally after its finished callback returns, so
+    //                                accepting here would promise a restart that cannot happen.
+    auto &sched = voice->rack->system->voice_scheduler();
+    const bool started = sched.play(emuenv.mem, voice);
+    if (!started) {
+        if (voice->state == ngs::VoiceState::VOICE_STATE_FINALIZING) {
+            // Ending has already been decided this frame; a restart would be undone immediately.
+            voice->is_pending = false;
+            return RET_ERROR(SCE_NGS_ERROR);
+        }
+
+        if (voice->state == ngs::VoiceState::VOICE_STATE_ACTIVE) {
+            // Already running. If it slipped out of the queue, put it back through the scheduler
+            // so patch dependency order is honoured.
+            sched.requeue_active(emuenv.mem, voice);
+        } else {
+            voice->is_pending = false;
+            return RET_ERROR(SCE_NGS_ERROR);
+        }
     }
     voice->is_pending = false;
 

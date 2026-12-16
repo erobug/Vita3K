@@ -110,6 +110,21 @@ bool VoiceScheduler::resume(const MemState &mem, Voice *voice) {
     return true;
 }
 
+bool VoiceScheduler::requeue_active(const MemState &mem, Voice *voice) {
+    const std::lock_guard<std::recursive_mutex> guard(mutex);
+    if (voice->state != VOICE_STATE_ACTIVE)
+        return false;
+    if (voice->is_paused)
+        return false;
+    if (std::ranges::find(queue, voice) != queue.end())
+        return false;
+
+    // deque_insert places the voice before the destinations it feeds, so a resumed voice cannot
+    // jump ahead of its dependencies.
+    deque_insert(mem, voice);
+    return true;
+}
+
 bool VoiceScheduler::stop(const MemState &mem, Voice *voice) {
     const std::lock_guard<std::recursive_mutex> guard(mutex);
     if (voice->state != VOICE_STATE_ACTIVE && voice->state != VOICE_STATE_FINALIZING)
